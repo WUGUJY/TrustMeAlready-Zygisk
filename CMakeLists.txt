@@ -22,6 +22,10 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# 修复 Dobby ARM64 汇编：强制使用外部 GNU assembler
+# Clang integrated-as 不支持 @PAGE/@PAGEOFF 重定位
+set(CMAKE_ASM_FLAGS "${CMAKE_ASM_FLAGS} -no-integrated-as")
+
 # ============================================================
 # Dobby —— 内联 Hook 库
 # ============================================================
