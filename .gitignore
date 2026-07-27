@@ -1,0 +1,23 @@
+# Build
+build/
+output/
+*.o
+*.so
+*.a
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Dependencies
+external/
+_deps/
+
+# Temp
+*.zip
+*.tmp

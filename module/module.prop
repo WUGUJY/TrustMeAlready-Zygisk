@@ -1,0 +1,6 @@
+id=trustme-zygisk
+name=TrustMe Zygisk (SSL Pinning Bypass)
+version=v1.0
+versionCode=1
+author=Based on ViRb3/TrustMeAlready
+description=绕过 SSL 证书绑定，无需 LSPosed！\n纯 Zygisk 模块，原理同 HMA-OSS\n在 system_server/App 进程创建时直接 Hook TrustManagerImpl\n用法：\n1. 安装此模块并重启\n2. 默认对所有 App 生效\n3. 可选：创建 /data/local/tmp/trustme_zygisk.conf 指定目标包名，每行一个包名，或用 * 表示全部

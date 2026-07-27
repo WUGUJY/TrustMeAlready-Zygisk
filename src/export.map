@@ -1,0 +1,10 @@
+# TrustMe Zygisk Module - Symbol Export Map
+# 只导出 Zygisk 需要的入口符号，其余全部隐藏
+
+{
+    global:
+        zygisk_module_entry;
+        JNI_OnLoad;
+    local:
+        *;
+};
