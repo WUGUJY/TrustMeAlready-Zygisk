@@ -1,15 +1,9 @@
 /*
- * trustme-zygisk: SSL Pinning Bypass Zygisk Module  
- * 无需 LSPosed！纯 Zygisk 注入 + Dobby 内联 Hook
- * 
- * 核心原理：
- *   1. Zygisk 在 App 进程 fork 时注入 libtrustme.so
- *   2. 使用 Dobby 对 TrustManagerImpl.checkTrustedRecursive 的编译入口做内联 Hook
- *   3. Hook 后直接返回空 ArrayList → 所有证书都被信任 → SSL Pinning 失效
+ * trustme-zygisk: SSL Pinning Bypass — 纯 Zygisk，零外部依赖
  *
- * 适用范围：Android 9-14 (API 28-34), arm64-v8a
+ * 无 Dobby，无第三方库。直接用 mprotect 修改 ArtMethod
+ * 入口指针替换 TrustManagerImpl.checkTrustedRecursive 为返回空列表。
  */
-
 #include <jni.h>
 #include <android/log.h>
 #include <dlfcn.h>
@@ -18,298 +12,223 @@
 #include <fstream>
 #include <mutex>
 #include <unistd.h>
-#include <sys/system_properties.h>
+#include <sys/mman.h>
 #include <cstring>
-#include <cstdlib>
 
 #include "zygisk.hpp"
-#include "dobby.h"
 
-#define TAG     "TrustMeZygisk"
-#define LOGI(...)  __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
-#define LOGW(...)  __android_log_print(ANDROID_LOG_WARN,  TAG, __VA_ARGS__)
-#define LOGE(...)  __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
-#define LOGD(...)  __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
-
-// ============================================================
-// 配置
-// ============================================================
-static const char* CONFIG_PATH = "/data/local/tmp/trustme_zygisk.conf";
+#define TAG  "TrustMeZygisk"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
 // ============================================================
 // 全局状态
 // ============================================================
-static JavaVM* g_jvm = nullptr;
-static jobject g_emptyArrayList = nullptr;  // 缓存的空 ArrayList 全局引用
-static std::mutex g_hookMutex;
-static bool g_hookInstalled = false;
-static void* g_originalCodeEntry = nullptr;
-
-// 配置状态
-static std::vector<std::string> targetPackages;
-static bool hookAll = true;  // 默认对所有 App 生效
+static jobject   g_emptyList = nullptr;    // 缓存空 ArrayList
+static bool      g_hookDone = false;
+static std::mutex g_mutex;
+static void*     g_trampMem = nullptr;     // mmap 分配的跳板内存
 
 // ============================================================
-// 配置读取
+// 替身函数 —— 被跳板调用
 // ============================================================
-static void loadConfig() {
-    std::ifstream file(CONFIG_PATH);
-    if (!file) {
-        LOGI("No config at %s → hooking ALL apps", CONFIG_PATH);
-        hookAll = true;
-        return;
-    }
-
-    hookAll = false;
-    targetPackages.clear();
-    std::string line;
-    
-    while (std::getline(file, line)) {
-        // trim
-        size_t s = line.find_first_not_of(" \t\r\n");
-        if (s == std::string::npos) continue;
-        line = line.substr(s);
-        if (line.empty() || line[0] == '#') continue;
-
-        if (line == "*" || line == "ALL") {
-            hookAll = true;
-            targetPackages.clear();
-            break;
-        }
-        targetPackages.push_back(line);
-    }
-    
-    LOGI("Config: hookAll=%d, targets=%zu", hookAll, targetPackages.size());
-}
-
-static bool shouldHook(const char* pkg) {
-    if (!pkg) return false;
-    if (isSpecialProcess(pkg)) return false;  // 跳过系统进程
-    if (hookAll) return true;
-    for (auto& t : targetPackages) {
-        if (t == pkg) return true;
-    }
-    return false;
+// checkTrustedRecursive 的"替身"。参数匹配调用约定（简单忽略），
+// 只返回预缓存的空 ArrayList。
+extern "C" void* replacementCheckTrusted(void*, ...) {
+    return (void*)g_emptyList;
 }
 
 // ============================================================
-// ArtMethod EntryPoint 探测
+// 极小 ARM64 跳板构建
 // ============================================================
+// 16 字节 ARM64 跳转指令：
+//   LDR X16, #8      ; 0x58000058
+//   BR  X16          ; 0xD61F0200
+//   .quad target      ; 目标地址 (8 字节)
+//
+// ART 在跳转中使用 x16/x17 作为临时寄存器，不会与参数冲突。
 
-static size_t g_entryPointOffset = 0;
+static const uint32_t TRAMP_INSN0 = 0x58000058; // ldr x16, #8 (PC+8)
+static const uint32_t TRAMP_INSN1 = 0xD61F0200; // br  x16
 
-static bool looksLikeCode(void* ptr) {
-    if (!ptr) return false;
-    auto addr = reinterpret_cast<uintptr_t>(ptr);
-    // 合法代码地址：> 4KB，4字节对齐（ARM）或16字节对齐（ARM64）
-    return (addr > 0x1000) && ((addr & 0x3) == 0);
+static void* allocTrampoline(void* target) {
+    size_t pageSz = sysconf(_SC_PAGESIZE);
+    void* mem = mmap(nullptr, pageSz,
+        PROT_READ | PROT_WRITE | PROT_EXEC,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) return nullptr;
+
+    auto* p = (uint32_t*)mem;
+    p[0] = TRAMP_INSN0;
+    p[1] = TRAMP_INSN1;
+    p[2] = (uint32_t)(uintptr_t)target;
+    p[3] = (uint32_t)((uintptr_t)target >> 32);
+
+    __builtin___clear_cache((char*)mem, (char*)mem + 16);
+    return mem;
 }
 
-static void detectEntryPointOffset(JNIEnv* env) {
-    if (g_entryPointOffset) return;
+// ============================================================
+// ArtMethod 入口偏移探测
+// ============================================================
+static size_t g_entryOff = 0;
 
-    // 使用 Object.toString() 进行探测——所有版本都有编译版本
-    jclass obj = env->FindClass("java/lang/Object");
-    auto toString = env->GetMethodID(obj, "toString", "()Ljava/lang/String;");
-    if (!toString) { g_entryPointOffset = 24; return; }
-
-    // 候选偏移量（按常见度排序）
-    const size_t candidates[] = {24, 16, 32, 0, 8, 40, 48, 56};
-    for (auto off : candidates) {
-        auto slot = reinterpret_cast<void**>(
-            reinterpret_cast<uint8_t*>(toString) + off);
-        if (looksLikeCode(*slot)) {
-            g_entryPointOffset = off;
-            LOGI("ArtMethod entryPoint offset = %zu (detected)", off);
+static void detectOffset(JNIEnv* env) {
+    if (g_entryOff) return;
+    jclass cls = env->FindClass("java/lang/Object");
+    auto m = env->GetMethodID(cls, "toString", "()Ljava/lang/String;");
+    for (size_t off : {24, 16, 32, 0, 8, 40}) {
+        auto ptr = *reinterpret_cast<void**>((uint8_t*)m + off);
+        if (ptr && (uintptr_t)ptr > 0x1000 && ((uintptr_t)ptr & 3) == 0) {
+            g_entryOff = off;
+            LOGI("ArtMethod entryPoint offset = %zu", off);
             return;
         }
     }
-    // fallback
-    g_entryPointOffset = sizeof(void*) == 8 ? 24 : 16;
-    LOGW("Using fallback entryPoint offset = %zu", g_entryPointOffset);
-}
-
-static void* entryPointOf(jmethodID m) {
-    if (!g_entryPointOffset || !m) return nullptr;
-    return *reinterpret_cast<void**>(
-        reinterpret_cast<uint8_t*>(m) + g_entryPointOffset);
-}
-
-// ============================================================
-// 替代函数：checkTrustedRecursive → 返回空列表
-// ============================================================
-// 
-// ARM64 调用约定：x0=this, x1-x7=参数, 返回值在 x0
-// 我们的函数签名要保持一致（返回 void* 即 x0）
-//
-// 注意：这个函数会在任意线程被调用（Binder 线程池），
-// 不能在此做重型 JNI 操作。直接返回预先缓存好的全局引用。
-
-__attribute__((visibility("default")))
-extern "C" void* trustme_replacement(void* /*this*/, ...) {
-    // 直接返回缓存的空 ArrayList — 无需 JNI 调用
-    return reinterpret_cast<void*>(g_emptyArrayList);
+    g_entryOff = sizeof(void*) == 8 ? 24 : 16;
+    LOGI("Fallback offset = %zu", g_entryOff);
 }
 
 // ============================================================
 // Hook 安装
 // ============================================================
+static bool install(JNIEnv* env) {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (g_hookDone) return true;
 
-static bool installHook(JNIEnv* env) {
-    std::lock_guard<std::mutex> lock(g_hookMutex);
-    
-    if (g_hookInstalled) return true;
+    detectOffset(env);
+    if (!g_entryOff) return false;
 
-    // === 第 1 步：探测 ArtMethod 偏移 ===
-    detectEntryPointOffset(env);
-    if (!g_entryPointOffset) {
-        LOGE("Cannot detect ArtMethod layout");
-        return false;
-    }
+    // 1) 找 TrustManagerImpl
+    jclass clsTM = env->FindClass("com/android/org/conscrypt/TrustManagerImpl");
+    if (!clsTM) { env->ExceptionClear(); return false; }
 
-    // === 第 2 步：获取 checkTrustedRecursive 的 ArtMethod 指针 ===
-    jclass clsTrustMgr = env->FindClass("com/android/org/conscrypt/TrustManagerImpl");
-    if (!clsTrustMgr) {
-        env->ExceptionClear();
-        LOGE("TrustManagerImpl not found (ROM may have renamed it)");
-        return false;
-    }
-
-    // 通过反射遍历方法，找到 checkTrustedRecursive
+    // 2) 找 checkTrustedRecursive 的 ArtMethod
     jclass clsMethod = env->FindClass("java/lang/reflect/Method");
     auto mGetName = env->GetMethodID(clsMethod, "getName", "()Ljava/lang/String;");
-    auto mGetDeclared = env->GetMethodID(
-        env->GetObjectClass(clsTrustMgr), "getDeclaredMethods", "()[Ljava/lang/reflect/Method;");
+    auto mGetDecl = env->GetMethodID(
+        env->GetObjectClass(clsTM), "getDeclaredMethods", "()[Ljava/lang/reflect/Method;");
+    auto arr = (jobjectArray)env->CallObjectMethod(clsTM, mGetDecl);
+    if (!arr) return false;
 
-    auto arr = reinterpret_cast<jobjectArray>(
-        env->CallObjectMethod(clsTrustMgr, mGetDeclared));
-    if (!arr) { LOGE("getDeclaredMethods returned null"); return false; }
+    jmethodID targetAM = nullptr;
+    jfieldID fArtMethod = env->GetFieldID(clsMethod, "artMethod", "J");
+    if (!fArtMethod) env->ExceptionClear();
 
-    jmethodID targetMethodId = nullptr;
-    jsize n = env->GetArrayLength(arr);
-
-    for (jsize i = 0; i < n; i++) {
-        auto m = env->GetObjectArrayElement(arr, i);
-        auto name = reinterpret_cast<jstring>(env->CallObjectMethod(m, mGetName));
-        const char* s = env->GetStringUTFChars(name, nullptr);
-        bool match = (strcmp(s, "checkTrustedRecursive") == 0);
-        env->ReleaseStringUTFChars(name, s);
+    for (jsize i = 0, n = env->GetArrayLength(arr); i < n; i++) {
+        auto mObj = env->GetObjectArrayElement(arr, i);
+        auto jname = (jstring)env->CallObjectMethod(mObj, mGetName);
+        const char* s = env->GetStringUTFChars(jname, nullptr);
+        bool match = !strcmp(s, "checkTrustedRecursive");
+        env->ReleaseStringUTFChars(jname, s);
         if (!match) continue;
-
-        // 通过 java.lang.reflect.Method.artMethod (long) 获取底层指针
-        jfieldID fArtMethod = env->GetFieldID(clsMethod, "artMethod", "J");
-        if (!fArtMethod) {
-            env->ExceptionClear();
-            // Android 14+ 可能用不同字段名
-            LOGE("Cannot access artMethod field");
-            continue;
-        }
-        targetMethodId = reinterpret_cast<jmethodID>(
-            env->GetLongField(m, fArtMethod));
-        LOGI("Found checkTrustedRecursive → ArtMethod=%p", targetMethodId);
+        if (fArtMethod) targetAM = (jmethodID)env->GetLongField(mObj, fArtMethod);
         break;
     }
 
-    if (!targetMethodId) {
-        LOGE("checkTrustedRecursive not found");
-        return false;
-    }
-
-    // === 第 3 步：获取编译入口点 ===
-    void* entry = entryPointOf(targetMethodId);
-    if (!entry) {
-        LOGE("Entry point is null (method may not be compiled yet)");
-        // 触发编译
-        env->CallStaticIntMethod(clsTrustMgr, 
-            env->GetStaticMethodID(clsTrustMgr, "hashCode", "()I"));
-        entry = entryPointOf(targetMethodId);
-        if (!entry) {
-            LOGE("Still no entry point after compilation trigger");
-            return false;
+    // 退路：尝试直接的 GetMethodID
+    if (!targetAM) {
+        const char* sigs[] = {
+            "([Ljava/security/cert/X509Certificate;Ljava/lang/String;[BLjava/lang/String;ZLjava/net/Socket;)Ljava/util/List;",
+            "([Ljava/security/cert/X509Certificate;Ljava/lang/String;Ljava/net/Socket;)Ljava/util/List;",
+        };
+        for (auto sig : sigs) {
+            targetAM = env->GetMethodID(clsTM, "checkTrustedRecursive", sig);
+            if (targetAM) break; else env->ExceptionClear();
         }
     }
-    LOGI("Original entry point: %p", entry);
+    if (!targetAM) { LOGE("checkTrustedRecursive not found"); return false; }
+    LOGI("Target ArtMethod = %p", targetAM);
 
-    // === 第 4 步：创建缓存的空 ArrayList ===
-    jclass clsArrayList = env->FindClass("java/util/ArrayList");
-    auto ctor = env->GetMethodID(clsArrayList, "<init>", "()V");
-    jobject localList = env->NewObject(clsArrayList, ctor);
-    g_emptyArrayList = env->NewGlobalRef(localList);
-    env->DeleteLocalRef(localList);
-    LOGI("Cached empty ArrayList global ref");
-
-    // === 第 5 步：Dobby 内联 Hook ===
-    int ret = DobbyHook(
-        entry,
-        reinterpret_cast<void*>(trustme_replacement),
-        &g_originalCodeEntry
-    );
-    if (ret != 0) {
-        LOGE("DobbyHook failed: %d", ret);
-        return false;
+    // 3) 获取编译入口
+    auto slot = reinterpret_cast<void**>((uint8_t*)targetAM + g_entryOff);
+    auto orig = *slot;
+    if (!orig) {
+        env->CallStaticIntMethod(clsTM, env->GetStaticMethodID(clsTM, "hashCode", "()I"));
+        orig = *slot;
     }
+    if (!orig) { LOGE("No compiled entry point"); return false; }
+    LOGI("Original compiled entry = %p", orig);
 
-    g_hookInstalled = true;
+    // 4) 预缓存空 ArrayList
+    jclass clsAL = env->FindClass("java/util/ArrayList");
+    auto ctor = env->GetMethodID(clsAL, "<init>", "()V");
+    jobject local = env->NewObject(clsAL, ctor);
+    g_emptyList = env->NewGlobalRef(local);
+    env->DeleteLocalRef(local);
+
+    // 5) 构建跳板
+    void* tramp = allocTrampoline((void*)replacementCheckTrusted);
+    if (!tramp) { LOGE("Failed to allocate trampoline"); return false; }
+    g_trampMem = tramp;
+
+    // 6) 写入 ArtMethod 入口指针
+    size_t pageSz = sysconf(_SC_PAGESIZE);
+    uintptr_t page = (uintptr_t)slot & ~(pageSz - 1);
+    mprotect((void*)page, pageSz, PROT_READ | PROT_WRITE);
+    *slot = tramp;
+    mprotect((void*)page, pageSz, PROT_READ);
+    __builtin___clear_cache((char*)slot, (char*)slot + sizeof(void*));
+
+    g_hookDone = true;
     LOGI("=== SSL Pinning Bypass ACTIVE ===");
     return true;
 }
 
 // ============================================================
-// Zygisk 回调
+// 配置
 // ============================================================
+static bool g_hookAll = true;
+static std::vector<std::string> g_targets;
 
-static void onAppStart(JNIEnv* env, jstring niceName) {
-    const char* pkg = getPackageName(env, niceName);
-    if (!pkg || !shouldHook(pkg)) return;
-
-    LOGI("App starting: %s → installing hook...", pkg);
-
-    // 短暂延迟确保 ClassLoader 就绪
-    struct timespec ts = {0, 100000000}; // 100ms
-    nanosleep(&ts, nullptr);
-
-    if (installHook(env)) {
-        LOGI("Hook OK for %s", pkg);
-    } else {
-        LOGE("Hook FAILED for %s", pkg);
-        // 即使 Hook 失败（比如方法还没编译），也不影响 App 正常运行
-        // 只是 SSL Pinning 绕不过
+static void loadCfg() {
+    std::ifstream f("/data/local/tmp/trustme_zygisk.conf");
+    if (!f) { g_hookAll = true; return; }
+    g_hookAll = false; g_targets.clear();
+    std::string ln;
+    while (std::getline(f, ln)) {
+        while (!ln.empty() && isspace(ln.front())) ln.erase(0, 1);
+        while (!ln.empty() && isspace(ln.back()))  ln.pop_back();
+        if (ln.empty() || ln[0] == '#') continue;
+        if (ln == "*") { g_hookAll = true; break; }
+        g_targets.push_back(ln);
     }
 }
 
-// ============================================================
-// C 入口：由 Magisk/KernelSU 调用
-// ============================================================
+static bool should(const char* p) {
+    if (!p || isSpecialProcess(p)) return false;
+    if (g_hookAll) return true;
+    for (auto& t : g_targets) if (t == p) return true;
+    return false;
+}
 
+// ============================================================
+// Zygisk 回调
+// ============================================================
+static void onApp(JNIEnv* env, jstring nice) {
+    const char* pkg = getPackageName(env, nice);
+    if (!pkg || !should(pkg)) return;
+    LOGI("App: %s → installing hook", pkg);
+    struct timespec ts = {0, 100000000}; nanosleep(&ts, nullptr);
+    install(env);
+}
+
+// ============================================================
+// 入口
+// ============================================================
 extern "C" {
-
 __attribute__((visibility("default")))
-void zygisk_module_entry(ZygiskModule* mod) {
-    LOGI("=== TrustMe Zygisk v1.0 loading (API %d) ===", mod->apiVersion);
-
-    loadConfig();
-
-    // 注册 App fork 回调（兼容 Zygisk v3/v4）
-    mod->onNativeForkAndSpecialize_v3 = [](JNIEnv* env, jclass, jint,
-        jintArray, jintArray, jobjectArray, jboolean,
-        jstring niceName, jstring, jstring, jstring) {
-        onAppStart(env, niceName);
+void zygisk_module_entry(ZygiskModule* m) {
+    LOGI("TrustMe Zygisk loading (API v%d)", m->apiVersion);
+    loadCfg();
+    m->onNativeForkAndSpecialize_v3 = [](JNIEnv* e, jclass, jint, jintArray,
+        jintArray, jobjectArray, jboolean, jstring n, jstring, jstring, jstring) {
+        onApp(e, n);
     };
-
-    // WebView/子进程也处理
-    mod->onSpecializeAppProcess_v3 = [](JNIEnv* env, jclass, jint,
-        jintArray, jintArray, jobjectArray, jboolean,
-        jstring niceName, jstring, jstring, jstring) {
-        onAppStart(env, niceName);
-    };
-
-    LOGI("TrustMe Zygisk loaded — waiting for apps...");
+    m->onSpecializeAppProcess_v3 = m->onNativeForkAndSpecialize_v3;
+    LOGI("TrustMe loaded — waiting for apps...");
 }
 
 __attribute__((visibility("default")))
-jint JNI_OnLoad(JavaVM* vm, void*) {
-    g_jvm = vm;
-    return JNI_VERSION_1_6;
+jint JNI_OnLoad(JavaVM* vm, void*) { return JNI_VERSION_1_6; }
 }
-
-} // extern "C"
